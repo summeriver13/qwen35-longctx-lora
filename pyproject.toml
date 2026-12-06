@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "longctx-lora"
+version = "0.1.0"
+description = "Long-context LoRA/QLoRA training and logit-adjusted evaluation"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "longctx-lora contributors" }]
+# No runtime dependencies are declared on purpose: the exact GPU stack is
+# installed by scripts/setup_env.sh so the torch build matches the local CUDA.
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]

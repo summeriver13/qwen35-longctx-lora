@@ -1,0 +1,31 @@
+# local secrets and machine overrides
+*.env
+*.local
+*.pem
+*.key
+
+# environments
+.venv*/
+venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+
+# private data pack and run artifacts
+data/
+packs/
+runs/
+outputs/
+*.tar.gz
+*.log
+
+# model weights and exports
+*.safetensors
+*.bin
+*.gguf
+*.pdf
+
+# editors and OS
+.DS_Store
+.idea/
+.vscode/

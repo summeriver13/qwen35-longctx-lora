@@ -1,0 +1,32 @@
+{
+  "labels": [
+    "ClassA",
+    "ClassB",
+    "ClassC",
+    "ClassD"
+  ],
+  "primary_label": "ClassA",
+  "system_prompt": "You assign exactly one class per query. Reply with JSON only.",
+  "user_template": "### Recent history ({n} items)\n{history}\n\n### Query\n{question}",
+  "answer_template": "{\"label\": \"{label}\"}",
+  "history_field": "history",
+  "query_field": "query",
+  "label_field": "label",
+  "id_field": "_key",
+  "history_separator": "\n",
+  "chat_template_kwargs": {
+    "enable_thinking": false
+  },
+  "expected_counts": {
+    "train": 400,
+    "dev": 100,
+    "test": 300
+  },
+  "files": {
+    "features": "features.jsonl",
+    "labels": "labels.jsonl",
+    "split": "split.json",
+    "baseline": "baseline_scores.jsonl",
+    "compare": "compare_scores.jsonl"
+  }
+}
