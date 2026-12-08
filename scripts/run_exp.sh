@@ -9,6 +9,9 @@
 #   bash scripts/run_exp.sh --preset 9b-4bit --model-dir models/<name>
 set -euo pipefail
 
+# Variable-length batches fragment the caching allocator; one expandable pool instead.
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+
 PRESET=""
 MODEL_ID=""
 MODEL_DIR=""
@@ -26,12 +29,14 @@ BASELINE=""
 COMPARE=""
 SCORE_BATCH=""
 SKIP_FETCH=0
+PAD_MODE="dynamic"
+SAVE_ON_CPU=0
 
 usage() {
   cat <<'USAGE'
 run_exp.sh -- prepare, train, evaluate and pack one experiment
 
-  --preset NAME       8k | 16k | 26k | 9b-4bit (required)
+  --preset NAME       8k | 16k | 26k | 9b-4bit | 9b-4bit-16k | 9b-4bit-26k (required)
   --model-id REPO     hub repository to download (or pass --model-dir)
   --model-dir DIR     use a local model directory instead of downloading
   --task-config FILE  task config (default: <data-dir>/task_config.json)
@@ -46,14 +51,21 @@ run_exp.sh -- prepare, train, evaluate and pack one experiment
   --baseline FILE     prediction/score file for the paired comparison
   --compare FILE      second score file for the paired comparison
   --score-batch N     candidate answers per forward pass (default: preset)
+  --pad-mode MODE     fixed | dynamic (default: dynamic)
+  --save-on-cpu       keep the loss graph in CPU pinned memory (low-VRAM fallback)
   --venv DIR          virtualenv (default: .venv-gpu)
   -h, --help          this text
 
 Presets set the token budget, precision and scoring batch:
-  8k       8192 tokens, BF16
-  16k      16384 tokens, BF16
-  26k      26000 tokens, BF16
-  9b-4bit  8192 tokens, NF4
+  8k          8192 tokens, BF16
+  16k         16384 tokens, BF16
+  26k         26000 tokens, BF16
+  9b-4bit     8192 tokens, NF4
+  9b-4bit-16k 16384 tokens, NF4
+  9b-4bit-26k 26000 tokens, NF4
+
+The environment honours an inherited PYTORCH_CUDA_ALLOC_CONF; when unset this
+script exports expandable_segments:True.
 USAGE
 }
 
@@ -74,6 +86,8 @@ while [ $# -gt 0 ]; do
     --baseline) BASELINE="$2"; shift 2 ;;
     --compare) COMPARE="$2"; shift 2 ;;
     --score-batch) SCORE_BATCH="$2"; shift 2 ;;
+    --pad-mode) PAD_MODE="$2"; shift 2 ;;
+    --save-on-cpu) SAVE_ON_CPU=1; shift ;;
     --venv) VENV="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -85,7 +99,10 @@ case "$PRESET" in
   16k) MAX_LEN="16384"; PRECISION_FLAG="bf16_lora"; DEFAULT_BATCH="1" ;;
   26k) MAX_LEN="26000"; PRECISION_FLAG="bf16_lora"; DEFAULT_BATCH="1" ;;
   9b-4bit) MAX_LEN="8192"; PRECISION_FLAG="load_in_4bit"; DEFAULT_BATCH="1" ;;
-  *) echo "error: --preset must be one of 8k, 16k, 26k, 9b-4bit" >&2; exit 2 ;;
+  9b-4bit-16k) MAX_LEN="16384"; PRECISION_FLAG="load_in_4bit"; DEFAULT_BATCH="1" ;;
+  9b-4bit-26k) MAX_LEN="26000"; PRECISION_FLAG="load_in_4bit"; DEFAULT_BATCH="1" ;;
+  *) echo "error: --preset must be one of 8k, 16k, 26k, 9b-4bit, 9b-4bit-16k, 9b-4bit-26k" >&2
+     exit 2 ;;
 esac
 if [ -z "$SCORE_BATCH" ]; then SCORE_BATCH="$DEFAULT_BATCH"; fi
 if [ -z "$TASK_CONFIG" ]; then TASK_CONFIG="$DATA_DIR/task_config.json"; fi
@@ -128,8 +145,11 @@ print("snapshot:", path)
 PYCODE
 fi
 
-echo "== run $NAME | preset $PRESET | max_len $MAX_LEN | $PRECISION_FLAG"
+echo "== run $NAME | preset $PRESET | max_len $MAX_LEN | $PRECISION_FLAG | pad $PAD_MODE"
+TRAIN_EXTRA=""
+if [ "$SAVE_ON_CPU" = 1 ]; then TRAIN_EXTRA="--save_on_cpu"; fi
 echo "== train"
+# shellcheck disable=SC2086
 "$PY" -m longctx_lora.train \
   --task_config "$TASK_CONFIG" \
   --model_dir "$MODEL_DIR" \
@@ -137,7 +157,8 @@ echo "== train"
   --output_dir "$RUN_DIR" \
   --max_len "$MAX_LEN" \
   --max_history 0 \
-  --pad_mode dynamic \
+  --pad_mode "$PAD_MODE" \
+  $TRAIN_EXTRA \
   --epochs "$EPOCHS" \
   --accum "$ACCUM" \
   --lr "$LR" \

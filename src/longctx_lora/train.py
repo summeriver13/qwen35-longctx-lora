@@ -143,6 +143,10 @@ def main():
                     help="Optimizer step cap; 0 means a full run.")
     ap.add_argument("--reserve", type=int, default=RESERVE,
                     help="Tokens kept free for the answer when truncating history.")
+    ap.add_argument("--save_on_cpu", "--save-on-cpu", dest="save_on_cpu", action="store_true",
+                    default=False,
+                    help="Keep the loss graph in CPU pinned memory during backward; "
+                         "trades step time for activation memory.")
     args = ap.parse_args()
 
     C.apply_task(args)
@@ -156,6 +160,7 @@ def main():
     lora_r = args.lora_r
     pad_mode = args.pad_mode
     max_steps = args.max_steps
+    save_on_cpu = args.save_on_cpu
     seed = C.SEED
     out_dir = Path(args.output_dir) if args.output_dir else Path("runs") / (args.tag or "run")
     out_dir = out_dir.expanduser().resolve()
@@ -241,8 +246,13 @@ def main():
         for i, (k, ids_l, am_l, plen, alen, _) in enumerate(encoded):
             ids = torch.tensor([ids_l], device=C.torch_device())
             am = torch.tensor([am_l], device=C.torch_device())
-            loss = completion_loss_padded(model, ids, am, plen, alen) / accum
-            loss.backward()
+            if save_on_cpu:
+                with torch.autograd.graph.save_on_cpu(pin_memory=True):
+                    loss = completion_loss_padded(model, ids, am, plen, alen) / accum
+                    loss.backward()
+            else:
+                loss = completion_loss_padded(model, ids, am, plen, alen) / accum
+                loss.backward()
             running += float(loss.detach()) * accum
             micro += 1
             if micro % accum == 0 or i + 1 == len(encoded):
@@ -296,6 +306,7 @@ def main():
         "lr": lr,
         "lora_r": lora_r,
         "pad_mode": pad_mode,
+        "save_on_cpu": save_on_cpu,
         "eval_split": eval_split,
         "gradient_checkpointing": gc_status,
         "train_keys": len(train_keys),

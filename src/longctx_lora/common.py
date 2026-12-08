@@ -631,6 +631,15 @@ def attach_lora(model, quant=True, r=16):
         # The manual NF4 path never sets is_loaded_in_4bit, so the PEFT
         # use_gradient_checkpointing flag is a no-op here; enable it below.
         model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+        # PEFT upcasts every frozen weight to fp32. With a tied embedding matrix the
+        # vocabulary table alone then holds twice its BF16 footprint. Only the large
+        # frozen matrices go back, which is bit exact because they were loaded in BF16.
+        # Small layers (norms) keep the upcast: they cost little and stay fp32 in the
+        # forward pass, where the extra headroom helps.
+        import torch
+        for param in model.parameters():
+            if param.dtype == torch.float32 and not param.requires_grad and param.numel() > 1_000_000:
+                param.data = param.data.to(torch.bfloat16)
     cfg = LoraConfig(r=r, lora_alpha=2 * r, lora_dropout=0.05, bias="none",
                      task_type="CAUSAL_LM",
                      target_modules=["q_proj", "k_proj", "v_proj", "o_proj",

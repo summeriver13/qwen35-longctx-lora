@@ -7,6 +7,9 @@
 #   bash scripts/smoke.sh --model-dir models/<name> --task-config data/task_config.json
 set -euo pipefail
 
+# Two precisions in one process trip fragmentation; keep one expandable pool.
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+
 TASK_CONFIG=""
 MODEL_DIR=""
 DATA_DIR="data"
