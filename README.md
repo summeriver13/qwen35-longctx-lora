@@ -18,6 +18,11 @@ particular dataset, paper or result lives in the source.
 - **Two precisions, same code path.** NF4 weights with a hand-rolled quantizer
   (needed on classes where the library integration leaves plain BF16 modules) or
   native BF16, plus LoRA, gradient checkpointing and BF16 autocast.
+- **Frozen weights keep their load dtype.** The k-bit preparation step upcasts
+  every frozen weight to fp32; the large frozen matrices are cast back to BF16
+  right after, which stops a tied embedding table from holding twice its bytes.
+  The round trip is exact because the upcast itself changed no value, and small
+  norm layers keep their fp32 copy on purpose.
 - **Frozen logit adjustment.** A single temperature is fitted on the dev split
   for macro-F1, then frozen and applied once to the test split; results are
   reported adjusted and unadjusted, with McNemar tests and bootstrap intervals.
@@ -144,10 +149,20 @@ PYTHONPATH=src .venv-gpu/bin/python -m longctx_lora.eval_la \
     --task_config data/task_config.json --run_dir runs/my-run \
     --score_batch_size 1
 
+# score the backbone with no adapter at all
+PYTHONPATH=src .venv-gpu/bin/python -m longctx_lora.eval_la \
+    --task_config data/task_config.json --data_dir data \
+    --model_dir models/<backbone> --output_dir runs/zero-shot \
+    --zero_shot --max_len 3072 --score_batch_size 1
+
 # pack the result archives
 PYTHONPATH=src .venv-gpu/bin/python -m longctx_lora.pack_results \
     --run_dir runs/my-run --exp my-run
 ```
+
+`--zero_shot` skips adapter loading entirely and scores the backbone weights with
+the same dev-fitted tau protocol as an adapter run, so the untuned model becomes
+a drop-in baseline arm.
 
 Every command takes `--help`. `run_exp.sh` chains the three stages.
 
@@ -159,6 +174,31 @@ Presets:
 | `16k` | 16384 | BF16 | 1 |
 | `26k` | 26000 | BF16 | 1 |
 | `9b-4bit` | 8192 | NF4 | 1 |
+| `9b-4bit-16k` | 16384 | NF4 | 1 |
+| `9b-4bit-26k` | 26000 | NF4 | 1 |
+
+`run_exp.sh` also passes `--pad-mode fixed|dynamic` through to training and
+accepts `--save-on-cpu`. Both shell scripts export
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` when the variable is unset,
+which keeps variable-length sequences from fragmenting the caching allocator.
+
+### Probing a budget that may not fit
+
+Four rows and two steps are enough to read peak VRAM and per-step time before
+committing to a long job:
+
+```
+PYTHONPATH=src .venv-gpu/bin/python -m longctx_lora.train \
+    --task_config data/task_config.json --data_dir data \
+    --model_dir models/<backbone> --output_dir runs/probe \
+    --max_len 26000 --max_history 0 --pad_mode fixed --load_in_4bit \
+    --train_rows 4 --max_steps 2 --eval_split none
+```
+
+Peak VRAM and step time land in `run_config.json`. If the step still does not
+fit, add `--save_on_cpu`: the loss graph is rebuilt from CPU pinned memory
+during backward, so activations live off the card. It is off by default, costs
+step time, and changes neither the weights nor the loss arithmetic.
 
 ## Outputs
 
@@ -196,7 +236,9 @@ credential-shaped tokens, local secrets files and anything above 1 MiB.
 
 - **CUDA out of memory at 8k.** Lower `--max_len`, switch to
   `--load_in_4bit`, keep `--score_batch_size 1`, and make sure no other
-  process holds the GPU.
+  process holds the GPU. For a budget that only just misses, add
+  `--save_on_cpu` and confirm `PYTORCH_CUDA_ALLOC_CONF` carries
+  `expandable_segments:True`.
 - **`bf16 supported: False`.** Older cards quantize only; use
   `--load_in_4bit` and expect slower steps.
 - **`flash_attention_2` fails.** The default `sdpa` needs nothing extra;

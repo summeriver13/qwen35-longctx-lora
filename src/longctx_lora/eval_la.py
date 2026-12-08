@@ -166,6 +166,9 @@ def main():
                     default=None, help="Prediction or score file for the primary comparison.")
     ap.add_argument("--compare_scores", "--compare-scores", dest="compare_scores", default=None,
                     help="Score file of a second system to compare against.")
+    ap.add_argument("--zero_shot", "--zero-shot", dest="zero_shot", action="store_true",
+                    default=False,
+                    help="Score the backbone as loaded: no adapter directory is read.")
     args = ap.parse_args()
 
     C.apply_task(args)
@@ -211,6 +214,7 @@ def main():
         len(train_keys), len(test_sel), {C.short(k): round(v, 4) for k, v in prior.items()},
         args.limit), flush=True)
 
+    zero_shot = args.zero_shot
     explicit = Path(args.adapter_dir).expanduser().resolve() if args.adapter_dir else None
     specific = explicit if explicit and (explicit / "adapter_config.json").exists() else None
     adapter_root = specific.parent if specific else (explicit or run_dir or out_dir)
@@ -223,54 +227,68 @@ def main():
         return adapter_root / ("adapter_%s%s" % (epoch, tag))
 
     single = False
-    if specific:
-        e1_dir = e2_dir = specific
-        single = True
+    if zero_shot:
+        # One arm only: the backbone weights, scored the same way as an adapter arm.
+        arms = ("raw",)
+        e1_dir = e2_dir = None
     else:
-        e1_dir, e2_dir = adapter_dir("e1"), adapter_dir("e2")
-        if e1_dir.exists() and not e2_dir.exists():
-            e2_dir = e1_dir
+        arms = ("e1", "e2")
+        if specific:
+            e1_dir = e2_dir = specific
             single = True
-    if not e1_dir.exists() or not e2_dir.exists():
-        raise SystemExit("missing adapters in %s: %s, %s" % (adapter_root, e1_dir, e2_dir))
-    if single:
-        print("single adapter for both epochs: %s" % e1_dir, flush=True)
+        else:
+            e1_dir, e2_dir = adapter_dir("e1"), adapter_dir("e2")
+            if e1_dir.exists() and not e2_dir.exists():
+                e2_dir = e1_dir
+                single = True
+        if not e1_dir.exists() or not e2_dir.exists():
+            raise SystemExit("missing adapters in %s: %s, %s" % (adapter_root, e1_dir, e2_dir))
+        if single:
+            print("single adapter for both epochs: %s" % e1_dir, flush=True)
 
     quant = C.PRECISION == "4bit"
     tok, base = C.load_model(quant=quant)
-    from peft import PeftModel
-    model = PeftModel.from_pretrained(base, str(e1_dir), adapter_name="e1")
-    model.load_adapter(str(e2_dir), adapter_name="e2")
-    model.eval()
+    if zero_shot:
+        print("zero-shot: no adapter loaded, scoring the backbone weights", flush=True)
+        model = base
+        model.eval()
+    else:
+        from peft import PeftModel
+        model = PeftModel.from_pretrained(base, str(e1_dir), adapter_name="e1")
+        model.load_adapter(str(e2_dir), adapter_name="e2")
+        model.eval()
 
     report = {
         "protocol": {"dev_n": len(dev_sel), "test_n": len(test_sel), "limit": args.limit,
                      "max_len": C.MAX_LEN, "max_history": C.HIST_K,
                      "precision": C.PRECISION, "score_batch_size": args.score_batch_size,
-                     "bootstrap_n": args.bootstrap_n, "tau_grid": [TAU_GRID[0], TAU_GRID[-1],
-                                                                  TAU_GRID[1] - TAU_GRID[0]]},
+                     "bootstrap_n": args.bootstrap_n, "zero_shot": zero_shot,
+                     "tau_grid": [TAU_GRID[0], TAU_GRID[-1],
+                                  TAU_GRID[1] - TAU_GRID[0]]},
         "task_config": C.TASK["path"],
         "labels": C.TASK["labels"],
         "primary_label": C.TASK["primary_label"],
         "prior": prior,
         "dev_gold": dict(Counter(gold[k] for k in dev_sel)),
-        "adapter_root": str(adapter_root),
-        "adapter_e1": str(e1_dir),
-        "adapter_e2": str(e2_dir),
+        "adapter_root": "none" if zero_shot else str(adapter_root),
+        "adapter_e1": "none" if zero_shot else str(e1_dir),
+        "adapter_e2": "none" if zero_shot else str(e2_dir),
         "tag": tag,
         "single_adapter": single,
     }
-    for ep in ("e1", "e2"):
-        model.set_adapter(ep)
+    for ep in arms:
+        if not zero_shot:
+            model.set_adapter(ep)
         rows = collect(model, tok, ds["features"], dev_sel, "dev%s_%s" % (tag, ep), out_dir,
                        args.score_batch_size)
         best, curve = fit_tau(rows, gold, prior, ep)
         report[ep] = {"tau": best["tau"], "dev": best, "curve": curve}
-    pick = max(("e1", "e2"), key=lambda e: report[e]["dev"]["macro_f1"])
+    pick = max(arms, key=lambda e: report[e]["dev"]["macro_f1"])
     report["pick"] = pick
     print("picked epoch %s" % pick, flush=True)
 
-    model.set_adapter(pick)
+    if not zero_shot:
+        model.set_adapter(pick)
     rows = collect(model, tok, ds["features"], test_sel, "test%s_%s" % (tag, pick), out_dir,
                    args.score_batch_size)
     tau = report[pick]["tau"]
